@@ -1,0 +1,13 @@
+[adapters.docker]
+tag = "dify-cache-pilot-web"
+no-git = true
+mount-cache = true
+command = [
+  "docker", "buildx", "build",
+  "--file", "Dockerfile",
+  "--platform", "linux/amd64",
+  "--build-arg", "COMMIT_SHA",
+  "--tag", "dify-web:cache-pilot",
+  "--load",
+  "..",
+]
