@@ -10,6 +10,7 @@ on:
         options:
           - cold
           - rolling
+          - load
 
 permissions:
   contents: read
@@ -37,6 +38,7 @@ jobs:
           ref: ${{ env.COMMIT_SHA }}
 
       - name: Log in to GHCR
+        if: inputs.phase != 'load'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -44,6 +46,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract Docker image labels
+        if: inputs.phase != 'load'
         id: metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
@@ -55,6 +58,7 @@ jobs:
 
       - name: Set the Docker cache plan
         env:
+          REPLAY_PHASE: ${{ inputs.phase }}
           IMAGE_METADATA: ${{ steps.metadata.outputs.json }}
         run: |
           test "$(git rev-parse HEAD)" = "$COMMIT_SHA"
@@ -64,18 +68,23 @@ jobs:
           import os
           from pathlib import Path
 
-          labels = json.loads(os.environ["IMAGE_METADATA"])["labels"]
-          image = os.environ["IMAGE"]
-          metadata_path = Path(os.environ["RUNNER_TEMP"]) / "dify-image.json"
           command = [
               "docker", "buildx", "build", "--file", "Dockerfile",
               "--platform", "linux/amd64", "--build-arg", "COMMIT_SHA",
-              "--provenance", "mode=max", "--progress", "plain",
-              "--metadata-file", str(metadata_path),
-              "--output", f"type=image,name={image},push-by-digest=true,name-canonical=true,push=true",
           ]
-          for name, value in labels.items():
-              command.extend(["--label", f"{name}={value}"])
+          if os.environ["REPLAY_PHASE"] == "load":
+              command.extend(["--tag", "dify-web:cache-pilot", "--load"])
+          else:
+              labels = json.loads(os.environ["IMAGE_METADATA"])["labels"]
+              image = os.environ["IMAGE"]
+              metadata_path = Path(os.environ["RUNNER_TEMP"]) / "dify-image.json"
+              command.extend([
+                  "--provenance", "mode=max", "--progress", "plain",
+                  "--metadata-file", str(metadata_path),
+                  "--output", f"type=image,name={image},push-by-digest=true,name-canonical=true,push=true",
+              ])
+              for name, value in labels.items():
+                  command.extend(["--label", f"{name}={value}"])
           command.append("..")
           Path("web/.boringcache.toml").write_text(
               '[adapters.docker]\ntag = "dify-cache-pilot-replay-20261202"\nno-git = true\n'
@@ -83,7 +92,7 @@ jobs:
           )
           PY
 
-      - name: Build and push the web image
+      - name: Build the web image
         uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
         env:
           BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.DIFY_DOCKER_CACHE_WORKSPACE }}
@@ -94,7 +103,14 @@ jobs:
           fail-on-cache-error: true
           diagnostics: summary
 
+      - name: Check the loaded web image
+        if: inputs.phase == 'load'
+        run: |
+          docker image inspect dify-web:cache-pilot --format '{{json .Config.Env}}' |
+            jq -e --arg revision "COMMIT_SHA=$COMMIT_SHA" 'index($revision) != null'
+
       - name: Check the image and provenance
+        if: inputs.phase != 'load'
         run: |
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/dify-image.json")
           ref="$IMAGE@$digest"
