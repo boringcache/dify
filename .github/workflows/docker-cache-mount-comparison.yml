@@ -1,0 +1,171 @@
+name: Compare Dify web Docker cache mounts
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Dify source revision or image-load check
+        required: true
+        type: choice
+        options:
+          - seed
+          - lockfile
+          - web-first
+          - web-second
+          - load
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dify-web-docker-cache-mount-comparison
+  cancel-in-progress: false
+
+jobs:
+  web:
+    name: ${{ inputs.phase }} / ${{ matrix.cache }}
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: ${{ fromJSON(inputs.phase == 'load' && '["mounts"]' || '["layers","mounts"]') }}
+    if: github.repository == 'boringcache/dify' && github.ref == 'refs/heads/main' && vars.DIFY_DOCKER_CACHE_WORKSPACE != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      COMMIT_SHA: >-
+        ${{ inputs.phase == 'seed' && 'ea47d7ddc96dd2a1b6433d8e8de1ce7febeb1fdc'
+          || inputs.phase == 'lockfile' && 'c14736cb4100ba2490d32c3a1e491d8b690013eb'
+          || inputs.phase == 'web-first' && 'd56156cba67b045eed0d65225e5fd66bd9dffd57'
+          || 'e9feb35dd608862696348f9205fdeb28cbc6dbb1' }}
+      CACHE_LAYOUT: ${{ matrix.cache }}
+      IMAGE: ghcr.io/boringcache/dify-web-cache-pilot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.COMMIT_SHA }}
+
+      - name: Log in to GHCR
+        if: inputs.phase != 'load'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker image labels
+        if: inputs.phase != 'load'
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.COMMIT_SHA }}
+            org.opencontainers.image.source=https://github.com/langgenius/dify
+            org.opencontainers.image.url=https://github.com/langgenius/dify
+
+      - name: Set the Docker cache plan
+        env:
+          REPLAY_PHASE: ${{ inputs.phase }}
+          IMAGE_METADATA: ${{ steps.metadata.outputs.json }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT_SHA"
+          printf '\n%s\n' '**/.boringcache.toml' >> .dockerignore
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          command = [
+              "docker", "buildx", "build", "--file", "Dockerfile",
+              "--platform", "linux/amd64", "--build-arg", "COMMIT_SHA",
+          ]
+          if os.environ["REPLAY_PHASE"] == "load":
+              command.extend(["--tag", "dify-web:cache-pilot", "--load"])
+          else:
+              labels = json.loads(os.environ["IMAGE_METADATA"])["labels"]
+              image = os.environ["IMAGE"]
+              metadata_path = Path(os.environ["RUNNER_TEMP"]) / "dify-image.json"
+              command.extend([
+                  "--provenance", "mode=max", "--progress", "plain",
+                  "--metadata-file", str(metadata_path),
+                  "--output", f"type=image,name={image},push-by-digest=true,name-canonical=true,push=true",
+              ])
+              for name, value in labels.items():
+                  command.extend(["--label", f"{name}={value}"])
+          mounted = os.environ["CACHE_LAYOUT"] == "mounts"
+          tag = "dify-cache-pilot-mount-comparison-20261202-" + os.environ["CACHE_LAYOUT"]
+          if mounted:
+              dockerfile = Path("web/Dockerfile")
+              original = dockerfile.read_text()
+              mounts = {
+                  "pnpm install --frozen-lockfile --ignore-scripts": (
+                      "id=dify-pnpm,target=/pnpm/store,sharing=locked", " --store-dir /pnpm/store"
+                  ),
+                  "pnpm build": ("id=dify-next,target=/app/web/.next/cache,sharing=locked", ""),
+              }
+              for build, (mount, args) in mounts.items():
+                  instruction = f"RUN {build}\n"
+                  if original.count(instruction) != 1:
+                      raise ValueError(f"Expected exactly one Dockerfile instruction: {instruction.strip()}")
+                  original = original.replace(
+                      instruction, f"RUN --mount=type=cache,{mount} " + chr(92) + f"\n    {build}{args}\n"
+                  )
+              dockerfile.write_text(original)
+          command.append("..")
+          Path("web/.boringcache.toml").write_text(
+              f'[adapters.docker]\ntag = "{tag}"\nno-git = true\n'
+              + ("mount-cache = true\n" if mounted else "")
+              + "command = " + json.dumps(command, ensure_ascii=False) + "\n"
+          )
+          PY
+
+      - name: Build the web image
+        uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
+        env:
+          BORINGCACHE_OBSERVABILITY_JSONL_PATH: ${{ runner.temp }}/dify-cache-evidence.jsonl
+          BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.DIFY_DOCKER_CACHE_WORKSPACE }}
+        with:
+          mode: docker
+          working-directory: web
+          trust-policy: publish
+          fail-on-cache-error: true
+          diagnostics: summary
+
+      - name: Record cache mount timings
+        run: |
+          jq -c 'select(.operation == "cache_session_summary") |
+            {
+              mount_samples: [
+                .buildkit.mountcache.samples[]? |
+                select(.event == "mountcache_hydrate_hit" or .event == "mountcache_publish_done") |
+                {cache_id, event, total_ms, transferred_bytes}
+              ],
+              vertex_timing: .buildkit.vertex_timing
+            }' "$RUNNER_TEMP/dify-cache-evidence.jsonl"
+
+      - name: Check the loaded web image
+        if: inputs.phase == 'load'
+        run: |
+          docker image inspect dify-web:cache-pilot --format '{{json .Config.Env}}' |
+            jq -e --arg revision "COMMIT_SHA=$COMMIT_SHA" 'index($revision) != null'
+
+      - name: Check the image and provenance
+        if: inputs.phase != 'load'
+        run: |
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/dify-image.json")
+          ref="$IMAGE@$digest"
+          docker buildx imagetools inspect "$ref" --format '{{json .Image}}' |
+            jq -e --arg revision "$COMMIT_SHA" '
+              any(.. | objects;
+                (.Labels["org.opencontainers.image.revision"] == $revision) and
+                ((.Env // []) | index("COMMIT_SHA=" + $revision) != null)
+              )'
+          docker buildx imagetools inspect "$ref" --format '{{json .Provenance}}' |
+            jq -e --arg revision "$COMMIT_SHA" '
+              any(.. | objects; .["build-arg:COMMIT_SHA"] == $revision)'
+          printf 'Verified image and max-mode provenance: %s\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
