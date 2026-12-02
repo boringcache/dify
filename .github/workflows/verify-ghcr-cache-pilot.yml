@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 241c6be90256f3451338712a579cc13c3d06e11d
+          ref: 970436bb0af28da221865a6fde40401c96eff561
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -34,48 +34,48 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install BoringCache
-        env:
-          CLI_SHA256: 3265af3b0f1c8866c9f8854585d2d1eb699120986e96a4e8eb1bbf7e11575ff0
-        run: |
-          cd "$RUNNER_TEMP"
-          curl --fail --silent --show-error --location \
-            https://artifacts.boringcache.com/releases/cli/v1.50.1/boringcache-linux-amd64 \
-            --output boringcache
-          printf '%s  boringcache\n' "$CLI_SHA256" | sha256sum --check
-          chmod +x boringcache
-
       - name: Extract metadata for Docker
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           labels: |
-            org.opencontainers.image.revision=241c6be90256f3451338712a579cc13c3d06e11d
+            org.opencontainers.image.revision=970436bb0af28da221865a6fde40401c96eff561
             org.opencontainers.image.source=https://github.com/boringcache/dify
 
-      - name: Build and push the web image
+      - name: Set the Docker build command
         working-directory: web
+        env:
+          IMAGE_LABELS: ${{ toJSON(fromJSON(steps.meta.outputs.json).labels) }}
+        run: |
+          jq -nr --arg image "$IMAGE" --arg metadata "$RUNNER_TEMP/dify-web-build.json" \
+            --argjson labels "$IMAGE_LABELS" '
+              [
+                "docker", "buildx", "build",
+                "--file", "Dockerfile", "--platform", "linux/amd64",
+                "--build-arg", "COMMIT_SHA", "--provenance", "mode=max",
+                "--metadata-file", $metadata,
+                "--output", "type=image,name=\($image),push-by-digest=true,name-canonical=true,push=true"
+              ] + ($labels | to_entries | map("--label", "\(.key)=\(.value)")) + [".."]
+              | "command = \(tojson)"
+            ' >> .boringcache.toml
+
+      - name: Build and push the web image
+        uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
         env:
           BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.DIFY_DOCKER_CACHE_WORKSPACE }}
           COMMIT_SHA: ${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
-          IMAGE_LABELS: ${{ steps.meta.outputs.labels }}
+        with:
+          mode: docker
+          working-directory: web
+          trust-policy: publish
+          fail-on-cache-error: true
+
+      - name: Verify the published image
+        env:
+          COMMIT_SHA: ${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
         run: |
-          labels=()
-          while IFS= read -r label; do
-            labels+=(--label "$label")
-          done <<< "$IMAGE_LABELS"
-
-          cli="$RUNNER_TEMP/boringcache"
-          metadata="$RUNNER_TEMP/dify-web-build.json"
-          "$cli" ci run --oidc-provider github-actions --fail-on-cache-error -- \
-            "$cli" docker --write --tag dify-cache-pilot-mount-comparison-20261202-mounts -- \
-            docker buildx build --file Dockerfile --platform linux/amd64 \
-              --build-arg "COMMIT_SHA=$COMMIT_SHA" "${labels[@]}" \
-              --provenance mode=max --metadata-file "$metadata" \
-              --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" ..
-
-          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/dify-web-build.json")
           printf 'Published %s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
           test "$(git rev-parse HEAD)" = "$COMMIT_SHA"
