@@ -1,0 +1,73 @@
+name: Docker cache pilot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-cache-pilot-web
+  cancel-in-progress: false
+
+jobs:
+  web:
+    if: github.ref == 'refs/heads/main' && vars.DIFY_DOCKER_CACHE_WORKSPACE != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/dify-web-cache-pilot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Set the Docker build command
+        working-directory: web
+        env:
+          IMAGE_LABELS: ${{ toJSON(fromJSON(steps.meta.outputs.json).labels) }}
+        run: |
+          jq -nr --arg image "$IMAGE" --arg metadata "$RUNNER_TEMP/dify-web-build.json" \
+            --argjson labels "$IMAGE_LABELS" '
+              [
+                "docker", "buildx", "build",
+                "--file", "Dockerfile", "--platform", "linux/amd64",
+                "--build-arg", "COMMIT_SHA", "--provenance", "mode=max",
+                "--metadata-file", $metadata,
+                "--output", "type=image,name=\($image),push-by-digest=true,name-canonical=true,push=true"
+              ] + ($labels | to_entries | map("--label", "\(.key)=\(.value)")) + [".."]
+              | "command = \(tojson)"
+            ' >> .boringcache.toml
+
+      - name: Build and push the web image
+        uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
+        env:
+          BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.DIFY_DOCKER_CACHE_WORKSPACE }}
+          COMMIT_SHA: ${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
+        with:
+          mode: docker
+          working-directory: web
+          trust-policy: publish
+          fail-on-cache-error: true
+
+      - name: Record the image digest
+        run: |
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/dify-web-build.json")
+          printf 'Published %s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

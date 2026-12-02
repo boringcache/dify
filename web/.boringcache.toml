@@ -1,0 +1,5 @@
+[adapters.docker]
+tag = "dify-cache-pilot-web"
+no-git = true
+fail-on-cache-error = true
+mount-cache = true
