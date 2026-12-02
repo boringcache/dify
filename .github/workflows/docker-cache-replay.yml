@@ -1,0 +1,110 @@
+name: Dify web Docker cache replay
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Dify revision and cache phase
+        required: true
+        type: choice
+        options:
+          - cold
+          - rolling
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dify-web-docker-cache-replay
+  cancel-in-progress: false
+
+jobs:
+  web:
+    if: github.repository == 'boringcache/dify' && github.ref == 'refs/heads/main' && vars.DIFY_DOCKER_CACHE_WORKSPACE != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      COMMIT_SHA: ${{ inputs.phase == 'cold' && '77b3dd50b1365143c41b8b1c1c501329d1bf097c' || 'd56156cba67b045eed0d65225e5fd66bd9dffd57' }}
+      IMAGE: ghcr.io/boringcache/dify-web-cache-pilot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.COMMIT_SHA }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker image labels
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.COMMIT_SHA }}
+            org.opencontainers.image.source=https://github.com/langgenius/dify
+            org.opencontainers.image.url=https://github.com/langgenius/dify
+
+      - name: Set the Docker cache plan
+        env:
+          IMAGE_METADATA: ${{ steps.metadata.outputs.json }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT_SHA"
+          printf '\n%s\n' '**/.boringcache.toml' >> .dockerignore
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          labels = json.loads(os.environ["IMAGE_METADATA"])["labels"]
+          image = os.environ["IMAGE"]
+          metadata_path = Path(os.environ["RUNNER_TEMP"]) / "dify-image.json"
+          command = [
+              "docker", "buildx", "build", "--file", "Dockerfile",
+              "--platform", "linux/amd64", "--build-arg", "COMMIT_SHA",
+              "--provenance", "mode=max", "--progress", "plain",
+              "--metadata-file", str(metadata_path),
+              "--output", f"type=image,name={image},push-by-digest=true,name-canonical=true,push=true",
+          ]
+          for name, value in labels.items():
+              command.extend(["--label", f"{name}={value}"])
+          command.append("..")
+          Path("web/.boringcache.toml").write_text(
+              '[adapters.docker]\ntag = "dify-cache-pilot-replay-20261202"\nno-git = true\n'
+              + "command = " + json.dumps(command, ensure_ascii=False) + "\n"
+          )
+          PY
+
+      - name: Build and push the web image
+        uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
+        env:
+          BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.DIFY_DOCKER_CACHE_WORKSPACE }}
+        with:
+          mode: docker
+          working-directory: web
+          trust-policy: publish
+          fail-on-cache-error: true
+          diagnostics: summary
+
+      - name: Check the image and provenance
+        run: |
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/dify-image.json")
+          ref="$IMAGE@$digest"
+          docker buildx imagetools inspect "$ref" --format '{{json .Image}}' |
+            jq -e --arg revision "$COMMIT_SHA" '
+              any(.. | objects;
+                (.Labels["org.opencontainers.image.revision"] == $revision) and
+                ((.Env // []) | index("COMMIT_SHA=" + $revision) != null)
+              )'
+          docker buildx imagetools inspect "$ref" --format '{{json .Provenance}}' |
+            jq -e --arg revision "$COMMIT_SHA" '
+              any(.. | objects; .["build-arg:COMMIT_SHA"] == $revision)'
+          printf 'Verified image and max-mode provenance: %s\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
