@@ -1,0 +1,42 @@
+name: Docker cache pilot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-cache-pilot-web
+  cancel-in-progress: false
+
+jobs:
+  web:
+    if: github.ref == 'refs/heads/main' && vars.DIFY_DOCKER_CACHE_WORKSPACE != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and load the web image
+        uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
+        env:
+          BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.DIFY_DOCKER_CACHE_WORKSPACE }}
+          COMMIT_SHA: ${{ github.sha }}
+        with:
+          mode: docker
+          working-directory: web
+          trust-policy: publish
+          fail-on-cache-error: true
+
+      - name: Check the web image revision
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          docker image inspect dify-web:cache-pilot --format '{{json .Config.Env}}' |
+            jq -e --arg revision "COMMIT_SHA=$COMMIT_SHA" 'index($revision) != null'
