@@ -33,7 +33,8 @@ COPY packages /app/packages
 RUN corepack install
 
 # Install workspace dependencies for the Docker build environment.
-RUN pnpm install --frozen-lockfile --ignore-scripts
+RUN --mount=type=cache,id=dify-pnpm,target=/pnpm/store,sharing=locked \
+    pnpm install --frozen-lockfile --ignore-scripts --store-dir /pnpm/store
 
 # build resources
 FROM base AS builder
@@ -44,7 +45,8 @@ COPY . .
 WORKDIR /app/web
 ENV NODE_OPTIONS="--max-old-space-size=4096"
 ENV pnpm_config_verify_deps_before_run=false
-RUN pnpm build
+RUN --mount=type=cache,id=dify-next,target=/app/web/.next/cache,sharing=locked \
+    pnpm build
 
 
 # production stage
